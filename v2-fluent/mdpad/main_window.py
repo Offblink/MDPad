@@ -2,14 +2,13 @@
 import os
 
 from PyQt5.QtCore import Qt, QSettings, QTimer
-from PyQt5.QtGui import QColor, QFont, QIcon, QTextCursor, QDragEnterEvent, QDropEvent, QKeySequence
+from PyQt5.QtGui import QFont, QIcon, QTextCursor, QDragEnterEvent, QDropEvent, QKeySequence
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter,
     QStatusBar, QFileDialog, QShortcut,
 )
 from qfluentwidgets import (
-    Action, ColorDialog, DropDownToolButton, FluentIcon, RoundMenu,
-    ToolButton, SegmentedWidget, InfoBar, InfoBarPosition,
+    FluentIcon, ToolButton, SegmentedWidget, InfoBar, InfoBarPosition,
     MessageBox, MessageBoxBase, BodyLabel, SubtitleLabel,
     PrimaryPushButton, PushButton, setTheme, Theme,
 )
@@ -18,7 +17,7 @@ from .preview import MarkdownPreview
 from .editor import CodeEditor
 from .dialogs import HelpDialog, _font_scale, _apply_font_scale
 from .search import FindReplaceDialog
-from . import annotations as annotation_io, colors as color_utils, io, recovery, __app_name__, __org_name__
+from . import annotations as annotation_io, io, recovery, __app_name__, __org_name__
 
 
 class SaveChangesDialog(MessageBoxBase):
@@ -164,9 +163,8 @@ class MainWindow(QMainWindow):
         self.link_btn = self._tool_button(FluentIcon.LINK, "插入链接 (Ctrl+L)", self.insert_link)
         self.code_btn = self._tool_button(FluentIcon.CODE, "插入代码块 (Ctrl+K)", self.insert_code_block)
         self.image_btn = self._tool_button(FluentIcon.PHOTO, "插入图片 (Ctrl+Shift+L)", self.insert_image)
-        self.color_btn = self._build_color_button()
         for btn in (self.bold_btn, self.italic_btn, self.header_btn, self.link_btn,
-                    self.code_btn, self.image_btn, self.color_btn):
+                    self.code_btn, self.image_btn):
             bar.addWidget(btn)
 
         bar.addSpacing(12)
@@ -226,27 +224,6 @@ class MainWindow(QMainWindow):
                 # 否则同一序列两处可匹配，Qt 判为歧义、两边都不触发。
                 shortcut.setContext(Qt.ApplicationShortcut)
             self._shortcuts.append(shortcut)
-
-    def _build_color_button(self):
-        """字体颜色下拉：预设色（单字标记名）+ 自定义选色面板 + 移除颜色。"""
-        menu = RoundMenu(parent=self)
-        for name, hex_color in color_utils.PRESET_COLORS:
-            action = Action(color_utils.swatch_icon(hex_color), name, parent=menu)
-            action.triggered.connect(lambda _checked=False, c=hex_color: self.apply_font_color(c))
-            menu.addAction(action)
-        menu.addSeparator()
-        custom = Action(FluentIcon.PALETTE, "自定义颜色…", parent=menu)
-        custom.triggered.connect(lambda _checked=False: self.choose_font_color())
-        menu.addAction(custom)
-        remove = Action(FluentIcon.DELETE, "移除颜色", parent=menu)
-        remove.triggered.connect(lambda _checked=False: self.remove_font_color())
-        menu.addAction(remove)
-
-        button = DropDownToolButton(FluentIcon.PALETTE, self.toolbar_area)
-        button.setToolTip("字体颜色（先选中文字）")
-        button.setMenu(menu)
-        button.setFixedSize(34, 34)
-        return button
 
     def _text_button(self, text, tip, slot):
         btn = ToolButton(self.toolbar_area)
@@ -591,84 +568,6 @@ class MainWindow(QMainWindow):
             cursor.insertText("![图片说明](path)")
         cursor.movePosition(QTextCursor.Left, QTextCursor.MoveAnchor, 5)  # 落在括号内、path 前
         self.text_edit.setTextCursor(cursor)
-
-    # ---------- 字体颜色 ----------
-
-    def _selection_context(self):
-        """单段选区上下文 (block, 块文本, 选区起点, 选区终点)；无选区或多段返回 None。"""
-        cursor = self.text_edit.textCursor()
-        if not cursor.hasSelection():
-            return None
-        document = self.text_edit.document()
-        start, end = cursor.selectionStart(), cursor.selectionEnd()
-        block = document.findBlock(start)
-        if block != document.findBlock(end - 1):
-            return None  # 跨段：不做外层标记识别，直接包裹
-        return block, block.text(), start - block.position(), end - block.position()
-
-    def _replace_block_range(self, block, start, end, new_text):
-        """替换块内 [start, end) 区间，光标落到替换后文本末尾。"""
-        cursor = QTextCursor(self.text_edit.document())
-        cursor.setPosition(block.position() + start)
-        cursor.setPosition(block.position() + end, QTextCursor.KeepAnchor)
-        cursor.insertText(new_text)
-        self.text_edit.setTextCursor(cursor)
-
-    def apply_font_color(self, color_hex):
-        """给选区上色：外层已有颜色标记则改色，否则包一层短标记。
-
-        写入 ``[红]文字[/]``（预设色）或 ``[#e81123]文字[/]``（自定义色）；
-        预览与导出由 color_ext 换成内联 HTML，编辑器里由 highlight 直接着色。
-        """
-        cursor = self.text_edit.textCursor()
-        if not cursor.hasSelection():
-            self.notify("info", "字体颜色", "请先选中要上色的文字", duration=2500)
-            return
-        context = self._selection_context()
-        if context is not None:
-            block, text, start, end = context
-            span = color_utils.surrounding_span(text, start, end)
-            if span is not None:
-                span_start, span_end, _ = span
-                wrapped = color_utils.wrap_colored(text[span_start:span_end], color_hex)
-                self._replace_block_range(block, span_start, span_end, wrapped)
-                return
-        selected = cursor.selectedText().replace("\u2029", "\n")
-        cursor.insertText(color_utils.wrap_colored(selected, color_hex))
-        self.text_edit.setTextCursor(cursor)
-
-    def remove_font_color(self):
-        """剥掉包住选区的颜色标记；选区本身没有标记时只提示、不改文档。"""
-        cursor = self.text_edit.textCursor()
-        if not cursor.hasSelection():
-            self.notify("info", "字体颜色", "请先选中要处理的文字", duration=2500)
-            return
-        context = self._selection_context()
-        if context is not None:
-            block, text, start, end = context
-            span = color_utils.surrounding_span(text, start, end)
-            if span is not None:
-                span_start, span_end, _ = span
-                inner = color_utils.unwrap_colored(text[span_start:span_end])
-                if inner is not None:
-                    self._replace_block_range(block, span_start, span_end, inner)
-                    return
-        selected = cursor.selectedText().replace("\u2029", "\n")
-        inner = color_utils.unwrap_colored(selected)
-        if inner is None:
-            self.notify("info", "字体颜色", "选区没有颜色标记", duration=2500)
-            return
-        cursor.insertText(inner)
-        self.text_edit.setTextCursor(cursor)
-
-    def choose_font_color(self):
-        """展开选色面板；确认后应用并把自定义色记进设置。"""
-        initial = QColor(self.settings.value("font_color", color_utils.PRESET_COLORS[0][1]))
-        dialog = ColorDialog(initial, "选择字体颜色", self)
-        if self._run_modal(dialog):
-            color_hex = dialog.color.name()
-            self.settings.setValue("font_color", color_hex)
-            self.apply_font_color(color_hex)
 
     # ---------- 视图开关 ----------
 

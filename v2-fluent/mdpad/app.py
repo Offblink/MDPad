@@ -11,7 +11,7 @@ from . import __app_name__, __org_name__, __org_domain__, recovery, singleton
 def _install_fluent_translator(app):
     """装 qfluentwidgets 自带的中文翻译。
 
-    内置控件（选色面板 ColorDialog、输入框右键菜单等）的文案走 tr()，不装翻译
+    内置控件（输入框右键菜单等）的文案走 tr()，不装翻译
     就是英文；应用本体是中文，这里统一成 zh_CN。
     """
     from qfluentwidgets import FluentTranslator

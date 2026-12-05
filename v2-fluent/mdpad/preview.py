@@ -14,7 +14,6 @@ from PyQt5.QtWebChannel import QWebChannel
 import markdown
 
 from .links import classify_navigation_url, local_path_from_navigation, _fix_local_paths
-from .color_ext import ColorExtension
 from .math_ext import KATEX_CSS, KATEX_DIR, KATEX_JS, MathExtension, render_function_js
 from .mermaid_ext import MERMAID_JS, MermaidExtension, render_function_js as mermaid_render_function_js
 from .srcmap import tag_top_blocks
@@ -351,7 +350,7 @@ BASE_HTML = """
         .mdpad-annot-swatch-blue { background: #bcdcff; }
 
         .mdpad-annot-note-btn,
-        #mdpad-annot-popover button {
+        #mdpad-annot-popover .mdpad-annot-popover-actions button {
             font: inherit;
             font-size: 13px;
             padding: 2px 8px;
@@ -383,7 +382,9 @@ BASE_HTML = """
         .mdpad-annot-text {
             box-sizing: border-box;
             width: 100%;
-            height: 96px;
+            height: 88px;
+            min-height: 88px;
+            max-height: 40vh;
             padding: 6px 8px;
             font: inherit;
             font-size: 14px;
@@ -391,12 +392,38 @@ BASE_HTML = """
             background: #fff;
             border: 1px solid #d0d7de;
             border-radius: 6px;
-            resize: vertical;
+            resize: none;              /* 原生缩放柄和滚动条都不要 */
+            overflow-y: auto;
+            overscroll-behavior: contain;  /* 滚到底也不把滚动链给预览页 */
+            scrollbar-width: thin;     /* 新内核；Chromium 83 主要走下面的 webkit 规则 */
         }
 
         .mdpad-annot-text:focus {
             outline: none;
             border-color: #0078d4;
+        }
+
+        /* 细滚动条：透明轨道 + 半透明圆角滑块，不要 Windows 原生带箭头的粗条 */
+        .mdpad-annot-text::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        .mdpad-annot-text::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        .mdpad-annot-text::-webkit-scrollbar-thumb {
+            background: rgba(27, 31, 35, 0.18);
+            border-radius: 3px;
+        }
+
+        .mdpad-annot-text::-webkit-scrollbar-thumb:hover {
+            background: rgba(27, 31, 35, 0.34);
+        }
+
+        .mdpad-annot-text::-webkit-scrollbar-button,
+        .mdpad-annot-text::-webkit-scrollbar-corner {
+            display: none;
         }
 
         .mdpad-annot-popover-actions {
@@ -961,6 +988,8 @@ BASE_HTML = """
                 }
             });
             input.addEventListener('input', function () {
+                mdpadAnnotFitNote(input);
+                mdpadAnnotKeepPopoverInView(box);
                 if (mdpadPopoverId) { mdpadAnnotSetNote(mdpadPopoverId, input.value); }
             });
             input.addEventListener('keydown', function (e) {
@@ -991,6 +1020,22 @@ BASE_HTML = """
             return null;
         }
 
+        // 笔记框高度跟着内容长，最多到窗口的四成；超出后才出现细滚动条
+        function mdpadAnnotFitNote(input) {
+            if (!input) { return; }
+            input.style.height = 'auto';
+            var limit = Math.max(88, Math.min(window.innerHeight * 0.4, window.innerHeight - 180));
+            var wanted = Math.min(Math.max(input.scrollHeight + 2, 88), limit);
+            input.style.height = wanted + 'px';
+        }
+
+        function mdpadAnnotKeepPopoverInView(box) {
+            var rect = box.getBoundingClientRect();
+            if (rect.bottom > window.innerHeight - 8) {
+                box.style.top = Math.max(8, window.innerHeight - rect.height - 8) + 'px';
+            }
+        }
+
         function mdpadAnnotOpenPopover(id, fallbackRect) {
             var record = mdpadAnnotRecord(id);
             if (!record) { return; }
@@ -1000,6 +1045,7 @@ BASE_HTML = """
             input.value = record.note || '';
             mdpadAnnotMarkColors(id, record.color || 'yellow');
             box.style.display = 'block';
+            mdpadAnnotFitNote(input);
             var rect = fallbackRect;
             var mark = mdpadAnnotFirstMark(id);
             if (mark) { rect = mark.getBoundingClientRect(); }
@@ -1114,10 +1160,11 @@ BASE_HTML = """
             }
         });
 
+        // 只跟页面自身的滚动：不能捕获笔记框/输入框内部的 scroll（会把笔记框关掉）
         window.addEventListener('scroll', function () {
             mdpadHideToolbar();
             mdpadAnnotClosePopover();
-        }, true);
+        });
 
         // 点到预览外面（工具栏/编辑器）时页面会失焦：收起浮层并恢复快捷键
         window.addEventListener('blur', function () {
@@ -1445,7 +1492,6 @@ class MarkdownPreview(QWebEngineView):
                 'markdown.extensions.nl2br',
                 MathExtension(),
                 MermaidExtension(),
-                ColorExtension(),
             ]
 
             # 顶层块先打上源码行号标记（跟随光标用；标记是 HTML 注释，不影响显示）
