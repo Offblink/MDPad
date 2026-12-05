@@ -349,6 +349,13 @@ BASE_HTML = """
         .mdpad-annot-swatch-green { background: #bfe6c9; }
         .mdpad-annot-swatch-blue { background: #bcdcff; }
 
+        /* 点选颜色后不要留下焦点方框（mousedown 已 preventDefault，这里再兜底） */
+        .mdpad-annot-swatch:focus,
+        .mdpad-annot-note-btn:focus,
+        #mdpad-annot-popover .mdpad-annot-popover-actions button:focus {
+            outline: none;
+        }
+
         .mdpad-annot-note-btn,
         #mdpad-annot-popover .mdpad-annot-popover-actions button {
             font: inherit;
@@ -974,7 +981,11 @@ BASE_HTML = """
             box.appendChild(colors);
             box.appendChild(input);
             box.appendChild(actions);
-            box.addEventListener('mousedown', function (e) { e.stopPropagation(); });
+            box.addEventListener('mousedown', function (e) {
+                // 色点/按钮不要抢焦点：QtWebEngine 会给聚焦的按钮画一圈橙色方框
+                if (e.target && e.target.tagName === 'BUTTON') { e.preventDefault(); }
+                e.stopPropagation();
+            });
             box.addEventListener('click', function (e) {
                 var color = e.target.getAttribute && e.target.getAttribute('data-color');
                 if (color && mdpadPopoverId) { mdpadAnnotSetColor(mdpadPopoverId, color); return; }
