@@ -1257,6 +1257,8 @@ BASE_HTML = """
             setTimeout(function () {
                 var captured = mdpadAnnotCapture();
                 if (!captured) { mdpadHideToolbar(); return; }
+                // 拖选可能从已有笔记框上开始：先收起旧框，别让它盖住选色浮条
+                mdpadAnnotClosePopover();
                 mdpadPendingAnchors = captured.anchors;
                 mdpadPendingRect = captured.rect;
                 mdpadShowToolbar(captured.rect);
@@ -1264,11 +1266,16 @@ BASE_HTML = """
         });
 
         document.addEventListener('click', function (e) {
+            var sel = window.getSelection();
+            var hasSelection = !!(sel && sel.rangeCount > 0 && !sel.isCollapsed);
             var node = e.target;
             while (node && node !== document) {
                 if (node.nodeType === 1 && node.tagName &&
                     node.tagName.toLowerCase() === 'mark' && node.classList &&
                     node.classList.contains('mdpad-annot')) {
+                    // 拖选结束时浏览器还会在同一个 mark 上补一个 click；
+                    // 有非折叠选区就说明用户是在选新范围，不能当成“点开旧笔记”。
+                    if (hasSelection) { return; }
                     e.preventDefault();
                     e.stopPropagation();
                     mdpadAnnotOpenPopover(node.getAttribute('data-annot-id'), null);
