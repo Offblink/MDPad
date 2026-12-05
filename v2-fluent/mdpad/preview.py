@@ -352,12 +352,14 @@ BASE_HTML = """
         /* 点选颜色后不要留下焦点方框（mousedown 已 preventDefault，这里再兜底） */
         .mdpad-annot-swatch:focus,
         .mdpad-annot-note-btn:focus,
-        #mdpad-annot-popover .mdpad-annot-popover-actions button:focus {
+        #mdpad-annot-popover .mdpad-annot-popover-actions button:focus,
+        #mdpad-annot-popover .mdpad-annot-confirm button:focus {
             outline: none;
         }
 
         .mdpad-annot-note-btn,
-        #mdpad-annot-popover .mdpad-annot-popover-actions button {
+        #mdpad-annot-popover .mdpad-annot-popover-actions button,
+        #mdpad-annot-popover .mdpad-annot-confirm button {
             font: inherit;
             font-size: 13px;
             padding: 2px 8px;
@@ -438,6 +440,21 @@ BASE_HTML = """
             justify-content: flex-end;
             gap: 8px;
             margin-top: 8px;
+        }
+
+        /* 删除确认：点「删除」后在同一弹窗里换成这一行，不走原生 confirm */
+        .mdpad-annot-confirm {
+            display: none;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 8px;
+        }
+
+        .mdpad-annot-confirm-label {
+            margin-right: auto;
+            font-size: 13px;
+            color: #6a737d;
         }
 
         #mdpad-annot-popover .mdpad-annot-danger { color: #d13438; }
@@ -978,9 +995,27 @@ BASE_HTML = """
             done.setAttribute('data-action', 'close');
             actions.appendChild(del);
             actions.appendChild(done);
+            var confirm = document.createElement('div');
+            confirm.className = 'mdpad-annot-confirm';
+            var ask = document.createElement('span');
+            ask.className = 'mdpad-annot-confirm-label';
+            ask.textContent = '删除这条划线笔记？';
+            var confirmDel = document.createElement('button');
+            confirmDel.type = 'button';
+            confirmDel.className = 'mdpad-annot-danger';
+            confirmDel.textContent = '删除';
+            confirmDel.setAttribute('data-action', 'confirm-delete');
+            var confirmCancel = document.createElement('button');
+            confirmCancel.type = 'button';
+            confirmCancel.textContent = '取消';
+            confirmCancel.setAttribute('data-action', 'cancel-delete');
+            confirm.appendChild(ask);
+            confirm.appendChild(confirmDel);
+            confirm.appendChild(confirmCancel);
             box.appendChild(colors);
             box.appendChild(input);
             box.appendChild(actions);
+            box.appendChild(confirm);
             box.addEventListener('mousedown', function (e) {
                 // 色点/按钮不要抢焦点：QtWebEngine 会给聚焦的按钮画一圈橙色方框
                 if (e.target && e.target.tagName === 'BUTTON') { e.preventDefault(); }
@@ -988,9 +1023,15 @@ BASE_HTML = """
             });
             box.addEventListener('click', function (e) {
                 var color = e.target.getAttribute && e.target.getAttribute('data-color');
-                if (color && mdpadPopoverId) { mdpadAnnotSetColor(mdpadPopoverId, color); return; }
+                if (color && mdpadPopoverId) {
+                    mdpadAnnotCancelDelete();
+                    mdpadAnnotSetColor(mdpadPopoverId, color);
+                    return;
+                }
                 var action = e.target.getAttribute && e.target.getAttribute('data-action');
-                if (action === 'delete') { mdpadAnnotDelete(mdpadPopoverId); return; }
+                if (action === 'delete') { mdpadAnnotAskDelete(); return; }
+                if (action === 'confirm-delete') { mdpadAnnotDelete(mdpadPopoverId); return; }
+                if (action === 'cancel-delete') { mdpadAnnotCancelDelete(); return; }
                 if (action === 'close') { mdpadAnnotClosePopover(); }
             });
             input.addEventListener('focus', function () {
@@ -1003,12 +1044,13 @@ BASE_HTML = """
                 mdpadAnnotKeepPopoverInView(box);
                 if (mdpadPopoverId) { mdpadAnnotSetNote(mdpadPopoverId, input.value); }
             });
-            input.addEventListener('keydown', function (e) {
-                if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    mdpadAnnotClosePopover();
-                }
+            box.addEventListener('keydown', function (e) {
+                if (e.key !== 'Escape') { return; }
+                e.preventDefault();
+                e.stopPropagation();
+                // Esc 先取消删除确认，再按一次才关弹窗
+                if (mdpadAnnotConfirmVisible()) { mdpadAnnotCancelDelete(); }
+                else { mdpadAnnotClosePopover(); }
             });
             box.style.display = 'none';
             document.body.appendChild(box);
@@ -1047,6 +1089,28 @@ BASE_HTML = """
             }
         }
 
+        function mdpadAnnotConfirmVisible() {
+            if (!mdpadAnnotationPopover) { return false; }
+            var confirm = mdpadAnnotationPopover.querySelector('.mdpad-annot-confirm');
+            return !!confirm && getComputedStyle(confirm).display !== 'none';
+        }
+
+        function mdpadAnnotAskDelete() {
+            if (!mdpadAnnotationPopover || !mdpadPopoverId) { return; }
+            var actions = mdpadAnnotationPopover.querySelector('.mdpad-annot-popover-actions');
+            var confirm = mdpadAnnotationPopover.querySelector('.mdpad-annot-confirm');
+            if (actions) { actions.style.display = 'none'; }
+            if (confirm) { confirm.style.display = 'flex'; }
+        }
+
+        function mdpadAnnotCancelDelete() {
+            if (!mdpadAnnotationPopover) { return; }
+            var actions = mdpadAnnotationPopover.querySelector('.mdpad-annot-popover-actions');
+            var confirm = mdpadAnnotationPopover.querySelector('.mdpad-annot-confirm');
+            if (actions) { actions.style.display = 'flex'; }
+            if (confirm) { confirm.style.display = 'none'; }
+        }
+
         function mdpadAnnotOpenPopover(id, fallbackRect) {
             var record = mdpadAnnotRecord(id);
             if (!record) { return; }
@@ -1056,6 +1120,7 @@ BASE_HTML = """
             input.value = record.note || '';
             mdpadAnnotMarkColors(id, record.color || 'yellow');
             box.style.display = 'block';
+            mdpadAnnotCancelDelete();
             mdpadAnnotFitNote(input);
             var rect = fallbackRect;
             var mark = mdpadAnnotFirstMark(id);
@@ -1079,6 +1144,7 @@ BASE_HTML = """
 
         function mdpadAnnotClosePopover() {
             if (!mdpadAnnotationPopover) { return; }
+            mdpadAnnotCancelDelete();
             mdpadAnnotationPopover.style.display = 'none';
             mdpadPopoverId = null;
             if (window.mdpadBridge && window.mdpadBridge.setNoteEditing) {
