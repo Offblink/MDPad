@@ -656,10 +656,11 @@ BASE_HTML = """
             var p = node && (node.nodeType === 1 ? node : node.parentNode);
             while (p && p.id !== 'content') {
                 var name = p.nodeName ? p.nodeName.toLowerCase() : '';
+                // 公式/流程图内部不能划线；已划线的 mark 不再跳过——允许重叠，
+                // 后划的会嵌套在旧 mark 里，点击时取最内层（较新的）那条。
                 if (name === 'script' || name === 'style') { return true; }
                 if (p.classList && (p.classList.contains('katex') ||
-                                    p.classList.contains('mdpad-mermaid') ||
-                                    p.classList.contains('mdpad-annot'))) { return true; }
+                                    p.classList.contains('mdpad-mermaid'))) { return true; }
                 p = p.parentNode;
             }
             return false;
@@ -731,6 +732,49 @@ BASE_HTML = """
             return code === 32 || code === 9 || code === 10 || code === 13;
         }
 
+        function mdpadAnnotAnchorKey(anchor) {
+            return anchor.block_line + ':' + anchor.offset + ':' + (anchor.quote || '').length;
+        }
+
+        // 起终点完全相同的划线不允许再建一条（同 id 多块的选区按整个锚点集合比对）。
+        function mdpadAnnotDuplicate(anchors) {
+            if (!anchors || !anchors.length) { return false; }
+            var wanted = {};
+            var i;
+            for (i = 0; i < anchors.length; i++) {
+                var key = mdpadAnnotAnchorKey(anchors[i]);
+                wanted[key] = (wanted[key] || 0) + 1;
+            }
+            var groups = {};
+            for (i = 0; i < mdpadAnnotationState.length; i++) {
+                var rec = mdpadAnnotationState[i];
+                if (!groups[rec.id]) { groups[rec.id] = []; }
+                groups[rec.id].push(rec);
+            }
+            for (var id in groups) {
+                var records = groups[id];
+                if (records.length !== anchors.length) { continue; }
+                var have = {};
+                var j;
+                for (j = 0; j < records.length; j++) {
+                    var haveKey = mdpadAnnotAnchorKey(records[j]);
+                    have[haveKey] = (have[haveKey] || 0) + 1;
+                }
+                var same = true;
+                var k;
+                for (k in wanted) {
+                    if ((have[k] || 0) !== wanted[k]) { same = false; break; }
+                }
+                if (same) {
+                    for (k in have) {
+                        if ((wanted[k] || 0) !== have[k]) { same = false; break; }
+                    }
+                }
+                if (same) { return true; }
+            }
+            return false;
+        }
+
         function mdpadAnnotCapture() {
             var sel = window.getSelection();
             if (!sel || sel.rangeCount === 0 || sel.isCollapsed) { return null; }
@@ -773,6 +817,7 @@ BASE_HTML = """
                 });
             }
             if (!anchors.length) { return null; }
+            if (mdpadAnnotDuplicate(anchors)) { return null; }
             return {anchors: anchors, rect: range.getBoundingClientRect()};
         }
 
