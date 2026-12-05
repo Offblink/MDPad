@@ -18,7 +18,7 @@ from .preview import MarkdownPreview
 from .editor import CodeEditor
 from .dialogs import HelpDialog, _font_scale, _apply_font_scale
 from .search import FindReplaceDialog
-from . import colors as color_utils, io, recovery, __app_name__, __org_name__
+from . import annotations as annotation_io, colors as color_utils, io, recovery, __app_name__, __org_name__
 
 
 class SaveChangesDialog(MessageBoxBase):
@@ -102,6 +102,11 @@ class MainWindow(QMainWindow):
         self._recovery_timer.setSingleShot(True)
         self._recovery_timer.setInterval(500)
         self._recovery_timer.timeout.connect(self._write_recovery)
+        # 划线笔记：笔记输入可能每键一次，sidecar 写盘合并到 200ms
+        self._annotation_timer = QTimer(self)
+        self._annotation_timer.setSingleShot(True)
+        self._annotation_timer.setInterval(200)
+        self._annotation_timer.timeout.connect(self._flush_annotations)
         # 启用拖放功能（编辑/预览组件自身不拦截）
         self.setAcceptDrops(True)
         self.init_ui()
@@ -276,6 +281,10 @@ class MainWindow(QMainWindow):
         self.preview = MarkdownPreview()
         self.preview._parent = self
         self.preview.setAcceptDrops(False)
+        # 划线笔记：增删改 → 合并写 sidecar；笔记框焦点 → 禁用窗口快捷键
+        self.preview.annotationsChanged.connect(self._on_annotations_changed)
+        self.preview.noteEditingChanged.connect(self._set_note_editing)
+        self.preview.annotationsApplied.connect(self._on_annotations_applied)
 
         self.editor_splitter.addWidget(self.text_edit)
         self.editor_splitter.addWidget(self.preview)
@@ -404,6 +413,7 @@ class MainWindow(QMainWindow):
         self.load_file(file_path)
 
     def closeEvent(self, event):
+        self._flush_annotations()
         if self.check_save_changes():
             self.save_settings()
             self._file_guard.release()
@@ -719,6 +729,43 @@ class MainWindow(QMainWindow):
         """
         self._offer_recovery(recovery.UNTITLED_KEY, self.text_edit.toPlainText(), "未命名文档")
 
+    # ---------- 划线笔记 ----------
+
+    def _set_note_editing(self, editing):
+        """笔记框打开时禁用窗口级快捷键（QShortcut 会穿透 QWebEngine 的输入框）。"""
+        for shortcut in self._shortcuts:
+            shortcut.setEnabled(not editing)
+
+    def _on_annotations_changed(self, _records):
+        if self.current_file:
+            self._annotation_timer.start()
+
+    def _flush_annotations(self):
+        """把预览里的标注写进文档旁的 sidecar（没有标注时删掉旧文件）。"""
+        self._annotation_timer.stop()
+        if not self.current_file:
+            return
+        try:
+            annotation_io.save_sidecar(self.current_file, self.preview.annotations())
+        except OSError as exc:
+            self.notify("error", "标注保存失败", str(exc))
+
+    def _load_annotations(self, file_path):
+        try:
+            return annotation_io.load_sidecar(file_path)
+        except (OSError, ValueError):
+            self.notify(
+                "warning", "标注读取失败",
+                f'"{os.path.basename(file_path)}" 的标注文件无法解析，本次先忽略。',
+            )
+            return []
+
+    def _on_annotations_applied(self, applied, total):
+        if total and applied < total:
+            self.status_bar.showMessage(
+                f"标注 {applied}/{total} 条已定位（被划的原文可能已修改）", 5000
+            )
+
     # ---------- 文件操作 ----------
 
     def _lock_current_file(self):
@@ -728,9 +775,11 @@ class MainWindow(QMainWindow):
 
     def new_file(self):
         if self.check_save_changes():
+            self._flush_annotations()
             self.text_edit.clear()
             self.current_file = None
             self._file_guard.release()
+            self.preview.set_annotations([])
             self.setWindowTitle('MDPad - Markdown 编辑器')
             self.notify("info", "已新建文件", "", duration=2000)
 
@@ -745,6 +794,8 @@ class MainWindow(QMainWindow):
             self.load_file(file_path)
 
     def load_file(self, file_path):
+        # 切文档前先把上一份的标注刷盘（笔记输入有 200ms 合并窗口）
+        self._flush_annotations()
         try:
             content = io.read_text_file(file_path)
         except Exception as e:
@@ -754,6 +805,7 @@ class MainWindow(QMainWindow):
         self.current_file = file_path
         self._lock_current_file()
         self.setWindowTitle(f'MDPad - {os.path.basename(file_path)}')
+        self.preview.set_annotations(self._load_annotations(file_path))
         # 强制更新预览，无论其当前是否可见；取消 setPlainText 触发的待定防抖渲染，避免重复
         self._preview_timer.stop()
         self.preview.update_preview(content)
@@ -790,6 +842,8 @@ class MainWindow(QMainWindow):
             self._lock_current_file()
             self.setWindowTitle(f'MDPad - {os.path.basename(file_path)}')
             self.text_edit.document().setModified(False)
+            # 另存为：标注跟着到新路径（原路径的 sidecar 原样留着）
+            self._flush_annotations()
             self.notify("success", "已保存", file_path)
         except Exception as e:
             self.notify("error", "保存失败", str(e))

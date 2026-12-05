@@ -1,10 +1,11 @@
 """Markdown 预览组件：QWebEngineView + 链接拦截 + 图片基准目录。"""
 import json
 import os
+import time
 import webbrowser
 import html as html_module
 
-from PyQt5.QtCore import Qt, QUrl, QObject, pyqtSlot
+from PyQt5.QtCore import Qt, QUrl, QObject, pyqtSignal, pyqtSlot
 from PyQt5.QtWebEngineWidgets import (
     QWebEngineView, QWebEnginePage, QWebEngineSettings,
 )
@@ -17,6 +18,7 @@ from .color_ext import ColorExtension
 from .math_ext import KATEX_CSS, KATEX_DIR, KATEX_JS, MathExtension, render_function_js
 from .mermaid_ext import MERMAID_JS, MermaidExtension, render_function_js as mermaid_render_function_js
 from .srcmap import tag_top_blocks
+from . import annotations
 
 
 # 预览页基础 HTML：样式 + JS→Python 桥 + 外部协议链接拦截
@@ -306,6 +308,110 @@ BASE_HTML = """
         mark.mdpad-find.mdpad-find-active {
             background: #9ecbff;
         }
+
+        /* 划线笔记：颜色只改底色，文字颜色继承正文 */
+        mark.mdpad-annot {
+            color: inherit;
+            padding: 0;
+            border-radius: 2px;
+            cursor: pointer;
+            box-shadow: inset 0 -0.15em 0 rgba(0, 0, 0, 0.08);
+        }
+
+        mark.mdpad-annot-yellow { background: rgba(255, 214, 10, 0.38); }
+        mark.mdpad-annot-green { background: rgba(52, 168, 83, 0.26); }
+        mark.mdpad-annot-blue { background: rgba(64, 150, 255, 0.26); }
+
+        mark.mdpad-annot:hover { filter: brightness(0.96); }
+
+        #mdpad-annot-toolbar {
+            position: fixed;
+            display: none;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 7px;
+            background: #fff;
+            border: 1px solid #d0d7de;
+            border-radius: 8px;
+            box-shadow: 0 4px 14px rgba(27, 31, 35, 0.18);
+            z-index: 2147483000;
+        }
+
+        .mdpad-annot-swatch {
+            width: 18px;
+            height: 18px;
+            padding: 0;
+            border: 1px solid rgba(27, 31, 35, 0.18);
+            border-radius: 50%;
+            cursor: pointer;
+        }
+
+        .mdpad-annot-swatch-yellow { background: #ffe680; }
+        .mdpad-annot-swatch-green { background: #bfe6c9; }
+        .mdpad-annot-swatch-blue { background: #bcdcff; }
+
+        .mdpad-annot-note-btn,
+        #mdpad-annot-popover button {
+            font: inherit;
+            font-size: 13px;
+            padding: 2px 8px;
+            border: 1px solid #d0d7de;
+            border-radius: 6px;
+            background: #f6f8fa;
+            color: #24292e;
+            cursor: pointer;
+        }
+
+        #mdpad-annot-popover {
+            position: fixed;
+            display: none;
+            width: 280px;
+            padding: 10px;
+            background: #fff;
+            border: 1px solid #d0d7de;
+            border-radius: 10px;
+            box-shadow: 0 8px 24px rgba(27, 31, 35, 0.22);
+            z-index: 2147483001;
+        }
+
+        .mdpad-annot-popover-colors {
+            display: flex;
+            gap: 6px;
+            margin-bottom: 8px;
+        }
+
+        .mdpad-annot-text {
+            box-sizing: border-box;
+            width: 100%;
+            height: 96px;
+            padding: 6px 8px;
+            font: inherit;
+            font-size: 14px;
+            color: #24292e;
+            background: #fff;
+            border: 1px solid #d0d7de;
+            border-radius: 6px;
+            resize: vertical;
+        }
+
+        .mdpad-annot-text:focus {
+            outline: none;
+            border-color: #0078d4;
+        }
+
+        .mdpad-annot-popover-actions {
+            display: flex;
+            justify-content: flex-end;
+            gap: 8px;
+            margin-top: 8px;
+        }
+
+        #mdpad-annot-popover .mdpad-annot-danger { color: #d13438; }
+        #mdpad-annot-popover .mdpad-annot-primary {
+            color: #fff;
+            background: #0078d4;
+            border-color: #0078d4;
+        }
     </style>
     <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
     <script>
@@ -484,6 +590,544 @@ BASE_HTML = """
             }
             return null;
         }
+
+        // ---------- 划线笔记 ----------
+        // 状态由 Python 侧持有；这里只负责：选区 → 锚点、DOM 重建后重放、页面内浮条/笔记框。
+        // 页面里不要长期保存节点引用：每次内容更新都是整块 innerHTML 替换。
+        var mdpadAnnotationState = [];
+        var mdpadAnnotationToolbar = null;
+        var mdpadAnnotationPopover = null;
+        var mdpadPendingAnchors = null;
+        var mdpadPendingRect = null;
+        var mdpadPopoverId = null;
+
+        function mdpadAnnotIsSkipped(node) {
+            var p = node && (node.nodeType === 1 ? node : node.parentNode);
+            while (p && p.id !== 'content') {
+                var name = p.nodeName ? p.nodeName.toLowerCase() : '';
+                if (name === 'script' || name === 'style') { return true; }
+                if (p.classList && (p.classList.contains('katex') ||
+                                    p.classList.contains('mdpad-mermaid') ||
+                                    p.classList.contains('mdpad-annot'))) { return true; }
+                p = p.parentNode;
+            }
+            return false;
+        }
+
+        // 块表：顶层兄弟里的 <!--mdpad-src:N--> 开新块，块内所有文本节点按文档顺序拼成 text。
+        // 文本里的 katex/mermaid 也计入（保证与 Range.toString 对齐），只标记 skip 不包裹。
+        function mdpadAnnotBuildMap() {
+            var content = document.getElementById('content');
+            var map = {content: content, text: '', nodes: [], blocks: []};
+            if (!content) { return map; }
+            var pos = 0;
+            var current = null;
+            var children = content.childNodes;
+            for (var i = 0; i < children.length; i++) {
+                var child = children[i];
+                if (child.nodeType === 8) {
+                    var data = child.data || '';
+                    if (data.indexOf('mdpad-src:') === 0) {
+                        var line = parseInt(data.slice('mdpad-src:'.length), 10);
+                        current = {line: isNaN(line) ? 0 : line, start: pos, end: pos};
+                        map.blocks.push(current);
+                        continue;
+                    }
+                }
+                if (child.nodeType === 3) {
+                    pos = mdpadAnnotAddText(map, child, pos);
+                } else if (child.nodeType === 1) {
+                    var walker = document.createTreeWalker(child, NodeFilter.SHOW_TEXT, null);
+                    var node;
+                    while ((node = walker.nextNode())) {
+                        pos = mdpadAnnotAddText(map, node, pos);
+                    }
+                }
+                if (current) { current.end = pos; }
+            }
+            return map;
+        }
+
+        function mdpadAnnotAddText(map, node, pos) {
+            var text = node.data || '';
+            if (text) {
+                map.nodes.push({node: node, start: pos, end: pos + text.length,
+                                skip: mdpadAnnotIsSkipped(node)});
+                node.__mdpadStart = pos;
+            }
+            map.text += text;
+            return pos + text.length;
+        }
+
+        function mdpadAnnotOffsetAt(map, container, offset) {
+            if (container.nodeType === 3) {
+                if (typeof container.__mdpadStart === 'number') {
+                    return container.__mdpadStart + offset;
+                }
+                return null;
+            }
+            var range = document.createRange();
+            try {
+                range.setStart(map.content, 0);
+                range.setEnd(container, offset);
+            } catch (e) {
+                return null;
+            }
+            return range.toString().length;
+        }
+
+        function mdpadAnnotIsSpaceCode(code) {
+            return code === 32 || code === 9 || code === 10 || code === 13;
+        }
+
+        function mdpadAnnotCapture() {
+            var sel = window.getSelection();
+            if (!sel || sel.rangeCount === 0 || sel.isCollapsed) { return null; }
+            var range = sel.getRangeAt(0);
+            var map = mdpadAnnotBuildMap();
+            var content = map.content;
+            if (!content || !content.contains(range.startContainer) ||
+                !content.contains(range.endContainer)) { return null; }
+            if (mdpadAnnotIsSkipped(range.startContainer) ||
+                mdpadAnnotIsSkipped(range.endContainer)) { return null; }
+            var globalStart = mdpadAnnotOffsetAt(map, range.startContainer, range.startOffset);
+            var globalEnd = mdpadAnnotOffsetAt(map, range.endContainer, range.endOffset);
+            if (globalStart === null || globalEnd === null || globalEnd <= globalStart) { return null; }
+            // 去掉选区两端的空白：跨块选择常把块间换行也带进来，标到空行上没有意义
+            while (globalStart < globalEnd &&
+                   mdpadAnnotIsSpaceCode(map.text.charCodeAt(globalStart))) {
+                globalStart++;
+            }
+            while (globalEnd > globalStart &&
+                   mdpadAnnotIsSpaceCode(map.text.charCodeAt(globalEnd - 1))) {
+                globalEnd--;
+            }
+            if (globalEnd <= globalStart) { return null; }
+            var anchors = [];
+            for (var i = 0; i < map.blocks.length; i++) {
+                var block = map.blocks[i];
+                var start = Math.max(globalStart, block.start);
+                var end = Math.min(globalEnd, block.end);
+                while (start < end && mdpadAnnotIsSpaceCode(map.text.charCodeAt(start))) { start++; }
+                while (end > start && mdpadAnnotIsSpaceCode(map.text.charCodeAt(end - 1))) { end--; }
+                if (end <= start) { continue; }
+                var quote = map.text.slice(start, end);
+                if (!quote.trim()) { continue; }
+                anchors.push({
+                    block_line: block.line,
+                    offset: start - block.start,
+                    quote: quote,
+                    prefix: map.text.slice(Math.max(block.start, start - 24), start),
+                    suffix: map.text.slice(end, Math.min(block.end, end + 24))
+                });
+            }
+            if (!anchors.length) { return null; }
+            return {anchors: anchors, rect: range.getBoundingClientRect()};
+        }
+
+        function mdpadAnnotPick(text, ann) {
+            var quote = ann.quote || '';
+            if (!quote) { return -1; }
+            var expected = typeof ann.offset === 'number' ? ann.offset : 0;
+            var prefix = ann.prefix || '';
+            var suffix = ann.suffix || '';
+            var best = -1;
+            var bestScore = -1e9;
+            var at = text.indexOf(quote);
+            while (at >= 0) {
+                var score = 0;
+                if (prefix && text.slice(Math.max(0, at - prefix.length), at) === prefix) { score += 2; }
+                if (suffix && text.slice(at + quote.length, at + quote.length + suffix.length) === suffix) { score += 2; }
+                score -= Math.min(1, Math.abs(at - expected) / Math.max(1, text.length));
+                if (score > bestScore) { bestScore = score; best = at; }
+                at = text.indexOf(quote, at + 1);
+            }
+            return best;
+        }
+
+        function mdpadAnnotLocate(map, ann) {
+            var ordered = [];
+            var i;
+            for (i = 0; i < map.blocks.length; i++) {
+                if (map.blocks[i].line === ann.block_line) { ordered.push(map.blocks[i]); }
+            }
+            for (i = 0; i < map.blocks.length; i++) {
+                if (map.blocks[i].line !== ann.block_line) { ordered.push(map.blocks[i]); }
+            }
+            for (i = 0; i < ordered.length; i++) {
+                var block = ordered[i];
+                var at = mdpadAnnotPick(map.text.slice(block.start, block.end), ann);
+                if (at >= 0) {
+                    var start = block.start + at;
+                    return {start: start, end: start + ann.quote.length};
+                }
+            }
+            return null;
+        }
+
+        function mdpadAnnotWrap(map, start, end, ann) {
+            var segments = [];
+            var i;
+            for (i = 0; i < map.nodes.length; i++) {
+                var info = map.nodes[i];
+                var from = Math.max(start, info.start);
+                var to = Math.min(end, info.end);
+                if (to <= from || info.skip) { continue; }
+                segments.push({node: info.node, start: from - info.start, end: to - info.start});
+            }
+            for (i = segments.length - 1; i >= 0; i--) {
+                var seg = segments[i];
+                if (!seg.node.parentNode) { continue; }
+                var range = document.createRange();
+                range.setStart(seg.node, seg.start);
+                range.setEnd(seg.node, seg.end);
+                var mark = document.createElement('mark');
+                mark.className = 'mdpad-annot mdpad-annot-' + (ann.color || 'yellow');
+                mark.setAttribute('data-annot-id', ann.id || '');
+                if (ann.note) { mark.title = ann.note; }
+                try {
+                    range.surroundContents(mark);
+                } catch (e) {
+                    // 跨元素/节点已被别的标注切开：跳过这一段
+                }
+            }
+            return segments.length > 0;
+        }
+
+        function mdpadAnnotClear() {
+            var marks = document.querySelectorAll('mark.mdpad-annot');
+            for (var i = marks.length - 1; i >= 0; i--) {
+                var mark = marks[i];
+                var parent = mark.parentNode;
+                if (!parent) { continue; }
+                while (mark.firstChild) { parent.insertBefore(mark.firstChild, mark); }
+                parent.removeChild(mark);
+                parent.normalize();
+            }
+        }
+
+        // 每条标注都对着重建的 map 定位：上一条包裹后文本节点会变，旧 map 不能再用。
+        function mdpadRenderAnnotations(list) {
+            mdpadAnnotationState = list || [];
+            mdpadAnnotClear();
+            var applied = 0;
+            for (var i = 0; i < mdpadAnnotationState.length; i++) {
+                var ann = mdpadAnnotationState[i];
+                if (!ann || !ann.quote) { continue; }
+                var map = mdpadAnnotBuildMap();
+                var loc = mdpadAnnotLocate(map, ann);
+                if (loc && mdpadAnnotWrap(map, loc.start, loc.end, ann)) { applied++; }
+            }
+            return applied;
+        }
+
+        function mdpadAnnotNewId() {
+            return 'a' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+        }
+
+        function mdpadEnsureToolbar() {
+            if (mdpadAnnotationToolbar) { return mdpadAnnotationToolbar; }
+            var bar = document.createElement('div');
+            bar.id = 'mdpad-annot-toolbar';
+            var colors = ['yellow', 'green', 'blue'];
+            for (var i = 0; i < colors.length; i++) {
+                var swatch = document.createElement('button');
+                swatch.type = 'button';
+                swatch.className = 'mdpad-annot-swatch mdpad-annot-swatch-' + colors[i];
+                swatch.title = '划线';
+                swatch.setAttribute('data-color', colors[i]);
+                bar.appendChild(swatch);
+            }
+            var note = document.createElement('button');
+            note.type = 'button';
+            note.className = 'mdpad-annot-note-btn';
+            note.textContent = '笔记';
+            note.setAttribute('data-action', 'note');
+            bar.appendChild(note);
+            bar.addEventListener('mousedown', function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+            });
+            bar.addEventListener('click', function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                var color = e.target.getAttribute('data-color');
+                if (color) { mdpadAnnotCommit(color, false); return; }
+                if (e.target.getAttribute('data-action') === 'note') {
+                    mdpadAnnotCommit('yellow', true);
+                }
+            });
+            bar.style.display = 'none';
+            document.body.appendChild(bar);
+            mdpadAnnotationToolbar = bar;
+            return bar;
+        }
+
+        function mdpadShowToolbar(rect) {
+            var bar = mdpadEnsureToolbar();
+            bar.style.display = 'flex';
+            var width = bar.offsetWidth || 120;
+            var height = bar.offsetHeight || 32;
+            var left = rect.left + rect.width / 2 - width / 2;
+            left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
+            var top = rect.bottom + 8;
+            if (top + height > window.innerHeight - 8) {
+                top = Math.max(8, rect.top - height - 8);
+            }
+            bar.style.left = left + 'px';
+            bar.style.top = top + 'px';
+        }
+
+        function mdpadHideToolbar() {
+            if (mdpadAnnotationToolbar) { mdpadAnnotationToolbar.style.display = 'none'; }
+            mdpadPendingAnchors = null;
+            mdpadPendingRect = null;
+        }
+
+        function mdpadAnnotCommit(color, withNote) {
+            if (!mdpadPendingAnchors || !mdpadPendingAnchors.length) { return; }
+            var anchors = mdpadPendingAnchors;
+            var rect = mdpadPendingRect;
+            var id = mdpadAnnotNewId();
+            if (window.mdpadBridge && window.mdpadBridge.addAnnotations) {
+                window.mdpadBridge.addAnnotations(JSON.stringify({
+                    id: id, color: color, note: '', annotations: anchors
+                }));
+            }
+            for (var i = 0; i < anchors.length; i++) {
+                mdpadAnnotationState.push({
+                    id: id,
+                    block_line: anchors[i].block_line,
+                    offset: anchors[i].offset,
+                    quote: anchors[i].quote,
+                    prefix: anchors[i].prefix,
+                    suffix: anchors[i].suffix,
+                    color: color,
+                    note: ''
+                });
+            }
+            mdpadRenderAnnotations(mdpadAnnotationState);
+            var sel = window.getSelection();
+            if (sel) { sel.removeAllRanges(); }
+            mdpadHideToolbar();
+            if (withNote) { mdpadAnnotOpenPopover(id, rect); }
+        }
+
+        function mdpadEnsurePopover() {
+            if (mdpadAnnotationPopover) { return mdpadAnnotationPopover; }
+            var box = document.createElement('div');
+            box.id = 'mdpad-annot-popover';
+            var colors = document.createElement('div');
+            colors.className = 'mdpad-annot-popover-colors';
+            var names = ['yellow', 'green', 'blue'];
+            for (var i = 0; i < names.length; i++) {
+                var dot = document.createElement('button');
+                dot.type = 'button';
+                dot.className = 'mdpad-annot-swatch mdpad-annot-swatch-' + names[i];
+                dot.setAttribute('data-color', names[i]);
+                colors.appendChild(dot);
+            }
+            var input = document.createElement('textarea');
+            input.className = 'mdpad-annot-text';
+            input.placeholder = '写点笔记…';
+            var actions = document.createElement('div');
+            actions.className = 'mdpad-annot-popover-actions';
+            var del = document.createElement('button');
+            del.type = 'button';
+            del.className = 'mdpad-annot-danger';
+            del.textContent = '删除';
+            del.setAttribute('data-action', 'delete');
+            var done = document.createElement('button');
+            done.type = 'button';
+            done.className = 'mdpad-annot-primary';
+            done.textContent = '完成';
+            done.setAttribute('data-action', 'close');
+            actions.appendChild(del);
+            actions.appendChild(done);
+            box.appendChild(colors);
+            box.appendChild(input);
+            box.appendChild(actions);
+            box.addEventListener('mousedown', function (e) { e.stopPropagation(); });
+            box.addEventListener('click', function (e) {
+                var color = e.target.getAttribute && e.target.getAttribute('data-color');
+                if (color && mdpadPopoverId) { mdpadAnnotSetColor(mdpadPopoverId, color); return; }
+                var action = e.target.getAttribute && e.target.getAttribute('data-action');
+                if (action === 'delete') { mdpadAnnotDelete(mdpadPopoverId); return; }
+                if (action === 'close') { mdpadAnnotClosePopover(); }
+            });
+            input.addEventListener('focus', function () {
+                if (window.mdpadBridge && window.mdpadBridge.setNoteEditing) {
+                    window.mdpadBridge.setNoteEditing(true);
+                }
+            });
+            input.addEventListener('input', function () {
+                if (mdpadPopoverId) { mdpadAnnotSetNote(mdpadPopoverId, input.value); }
+            });
+            input.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    mdpadAnnotClosePopover();
+                }
+            });
+            box.style.display = 'none';
+            document.body.appendChild(box);
+            mdpadAnnotationPopover = box;
+            return box;
+        }
+
+        function mdpadAnnotRecord(id) {
+            for (var i = 0; i < mdpadAnnotationState.length; i++) {
+                if (mdpadAnnotationState[i].id === id) { return mdpadAnnotationState[i]; }
+            }
+            return null;
+        }
+
+        function mdpadAnnotFirstMark(id) {
+            var marks = document.querySelectorAll('mark.mdpad-annot');
+            for (var i = 0; i < marks.length; i++) {
+                if (marks[i].getAttribute('data-annot-id') === id) { return marks[i]; }
+            }
+            return null;
+        }
+
+        function mdpadAnnotOpenPopover(id, fallbackRect) {
+            var record = mdpadAnnotRecord(id);
+            if (!record) { return; }
+            var box = mdpadEnsurePopover();
+            var input = box.querySelector('.mdpad-annot-text');
+            mdpadPopoverId = id;
+            input.value = record.note || '';
+            mdpadAnnotMarkColors(id, record.color || 'yellow');
+            box.style.display = 'block';
+            var rect = fallbackRect;
+            var mark = mdpadAnnotFirstMark(id);
+            if (mark) { rect = mark.getBoundingClientRect(); }
+            if (!rect) { rect = {left: 20, right: 20, top: 20, bottom: 20, width: 0, height: 0}; }
+            var width = box.offsetWidth || 280;
+            var height = box.offsetHeight || 180;
+            var left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+            var top = rect.bottom + 8;
+            if (top + height > window.innerHeight - 8) {
+                top = Math.max(8, rect.top - height - 8);
+            }
+            box.style.left = left + 'px';
+            box.style.top = top + 'px';
+            input.focus();
+            // 页面/窗口失焦时 focus 事件不一定到，这里显式通知一次：笔记框开着就禁用主窗口快捷键
+            if (window.mdpadBridge && window.mdpadBridge.setNoteEditing) {
+                window.mdpadBridge.setNoteEditing(true);
+            }
+        }
+
+        function mdpadAnnotClosePopover() {
+            if (!mdpadAnnotationPopover) { return; }
+            mdpadAnnotationPopover.style.display = 'none';
+            mdpadPopoverId = null;
+            if (window.mdpadBridge && window.mdpadBridge.setNoteEditing) {
+                window.mdpadBridge.setNoteEditing(false);
+            }
+        }
+
+        function mdpadAnnotSetNote(id, note) {
+            var changed = false;
+            for (var i = 0; i < mdpadAnnotationState.length; i++) {
+                if (mdpadAnnotationState[i].id === id) {
+                    mdpadAnnotationState[i].note = note;
+                    changed = true;
+                }
+            }
+            var marks = document.querySelectorAll('mark.mdpad-annot');
+            for (var j = 0; j < marks.length; j++) {
+                if (marks[j].getAttribute('data-annot-id') === id) {
+                    if (note) { marks[j].title = note; }
+                    else { marks[j].removeAttribute('title'); }
+                }
+            }
+            if (changed && window.mdpadBridge && window.mdpadBridge.updateAnnotation) {
+                window.mdpadBridge.updateAnnotation(id, note);
+            }
+        }
+
+        function mdpadAnnotMarkColors(id, color) {
+            var marks = document.querySelectorAll('mark.mdpad-annot');
+            for (var i = 0; i < marks.length; i++) {
+                if (marks[i].getAttribute('data-annot-id') === id) {
+                    marks[i].className = 'mdpad-annot mdpad-annot-' + color;
+                }
+            }
+        }
+
+        function mdpadAnnotSetColor(id, color) {
+            for (var i = 0; i < mdpadAnnotationState.length; i++) {
+                if (mdpadAnnotationState[i].id === id) { mdpadAnnotationState[i].color = color; }
+            }
+            mdpadAnnotMarkColors(id, color);
+            if (window.mdpadBridge && window.mdpadBridge.setAnnotationColor) {
+                window.mdpadBridge.setAnnotationColor(id, color);
+            }
+        }
+
+        function mdpadAnnotDelete(id) {
+            if (!id) { return; }
+            var kept = [];
+            for (var i = 0; i < mdpadAnnotationState.length; i++) {
+                if (mdpadAnnotationState[i].id !== id) { kept.push(mdpadAnnotationState[i]); }
+            }
+            mdpadAnnotationState = kept;
+            mdpadAnnotClosePopover();
+            mdpadRenderAnnotations(mdpadAnnotationState);
+            if (window.mdpadBridge && window.mdpadBridge.deleteAnnotation) {
+                window.mdpadBridge.deleteAnnotation(id);
+            }
+        }
+
+        document.addEventListener('mouseup', function (e) {
+            if (mdpadAnnotationPopover && mdpadAnnotationPopover.contains(e.target)) { return; }
+            if (mdpadAnnotationToolbar && mdpadAnnotationToolbar.contains(e.target)) { return; }
+            if (e.button !== 0) { return; }
+            setTimeout(function () {
+                var captured = mdpadAnnotCapture();
+                if (!captured) { mdpadHideToolbar(); return; }
+                mdpadPendingAnchors = captured.anchors;
+                mdpadPendingRect = captured.rect;
+                mdpadShowToolbar(captured.rect);
+            }, 0);
+        });
+
+        document.addEventListener('click', function (e) {
+            var node = e.target;
+            while (node && node !== document) {
+                if (node.nodeType === 1 && node.tagName &&
+                    node.tagName.toLowerCase() === 'mark' && node.classList &&
+                    node.classList.contains('mdpad-annot')) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    mdpadAnnotOpenPopover(node.getAttribute('data-annot-id'), null);
+                    return;
+                }
+                node = node.parentNode;
+            }
+            if (mdpadAnnotationPopover && mdpadAnnotationPopover.style.display !== 'none' &&
+                !mdpadAnnotationPopover.contains(e.target)) {
+                mdpadAnnotClosePopover();
+            }
+        });
+
+        window.addEventListener('scroll', function () {
+            mdpadHideToolbar();
+            mdpadAnnotClosePopover();
+        }, true);
+
+        // 点到预览外面（工具栏/编辑器）时页面会失焦：收起浮层并恢复快捷键
+        window.addEventListener('blur', function () {
+            mdpadHideToolbar();
+            mdpadAnnotClosePopover();
+        });
+
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape') { mdpadHideToolbar(); }
+        });
     </script>
 </head>
 <body>
@@ -512,11 +1156,38 @@ BASE_HTML = BASE_HTML.replace(
 
 
 class _ExternalLinkBridge(QObject):
-    """JS→Python 桥：把预览页中 Chromium 在导航管线前就拦截的外部协议链接（mailto: 等）交给 Python 打开"""
+    """JS→Python 桥：外部协议链接 + 划线笔记的增删改。
+
+    页面里的名字固定是 ``bridge``（``window.mdpadBridge``）；槽名必须与 JS 调用一致。
+    """
+
+    def __init__(self, preview, parent=None):
+        super().__init__(parent)
+        self._preview = preview
 
     @pyqtSlot(str)
     def openExternal(self, url):
         webbrowser.open(url)
+
+    @pyqtSlot(str)
+    def addAnnotations(self, payload):
+        self._preview.add_annotations_from_preview(payload)
+
+    @pyqtSlot(str, str)
+    def updateAnnotation(self, annotation_id, note):
+        self._preview.update_annotation_note(annotation_id, note)
+
+    @pyqtSlot(str, str)
+    def setAnnotationColor(self, annotation_id, color):
+        self._preview.set_annotation_color(annotation_id, color)
+
+    @pyqtSlot(str)
+    def deleteAnnotation(self, annotation_id):
+        self._preview.delete_annotation(annotation_id)
+
+    @pyqtSlot(bool)
+    def setNoteEditing(self, editing):
+        self._preview.noteEditingChanged.emit(bool(editing))
 
 
 class PreviewWebEnginePage(QWebEnginePage):
@@ -551,13 +1222,20 @@ class PreviewWebEnginePage(QWebEnginePage):
 class MarkdownPreview(QWebEngineView):
     """Markdown 预览组件"""
 
+    # 标注增删改后通知主窗口落盘（侧车 JSON）；笔记输入可能每键一次，由主窗口合并。
+    annotationsChanged = pyqtSignal(list)
+    # 页面里的笔记框获得/失去焦点：主窗口据此禁用 QShortcut（窗口级快捷键会穿透）。
+    noteEditingChanged = pyqtSignal(bool)
+    # 内容重建后实际重放成功的条数（总数），用于提示失效标注。
+    annotationsApplied = pyqtSignal(int, int)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setContextMenuPolicy(Qt.NoContextMenu)
         # 设置自定义页面来拦截外部链接
         self.setPage(PreviewWebEnginePage(self))
         # JS→Python 桥：处理 mailto: 等外部协议链接（Chromium 在导航前拦截，acceptNavigationRequest 收不到）
-        self._bridge = _ExternalLinkBridge(self)
+        self._bridge = _ExternalLinkBridge(self, self)
         self._channel = QWebChannel(self.page())
         self._channel.registerObject("bridge", self._bridge)
         self.page().setWebChannel(self._channel)
@@ -573,6 +1251,8 @@ class MarkdownPreview(QWebEngineView):
         self._base_html = BASE_HTML
         # 查找命中高亮状态：内容重建后据此重包（term, index, case_sensitive）
         self._highlight_state = None
+        # 划线笔记：锚点列表由主窗口从 sidecar 载入，之后每次内容重建都重放
+        self._annotations = []
 
         # 连接加载完成信号
         self.loadFinished.connect(self._on_load_finished)
@@ -588,10 +1268,12 @@ class MarkdownPreview(QWebEngineView):
             if self._scroll_position > 0:
                 self.page().runJavaScript(f"mdpadScrollTo(0, {self._scroll_position});")
 
-            # 如果有待更新的内容，现在更新
+            # 如果有待更新的内容，现在更新（内部会重放标注）
             if self._pending_update is not None:
                 self._update_content_with_js(self._pending_update)
                 self._pending_update = None
+            else:
+                self._apply_annotations()
             if self._highlight_state:
                 self.page().runJavaScript("mdpadReapplyHighlight();")
 
@@ -599,6 +1281,84 @@ class MarkdownPreview(QWebEngineView):
         """JavaScript回调函数，用于保存滚动位置"""
         if position is not None:
             self._scroll_position = position
+
+    # ---------- 划线笔记 ----------
+
+    def annotations(self):
+        """当前标注（含笔记/颜色），供主窗口写 sidecar。"""
+        return [dict(item) for item in self._annotations]
+
+    def set_annotations(self, records):
+        """载入一份标注；页面就绪时立即重放，未就绪则等 loadFinished。"""
+        self._annotations = [dict(item) for item in (records or [])]
+        self._apply_annotations()
+
+    def _apply_annotations(self):
+        """把 Python 侧标注交给页面重放；返回实际定位成功的条数。"""
+        if not self._is_initialized:
+            return
+        payload = json.dumps(self._annotations, ensure_ascii=False)
+        self.page().runJavaScript(
+            f"mdpadRenderAnnotations({payload});", self._on_annotations_applied
+        )
+
+    def _on_annotations_applied(self, applied):
+        if applied is None:
+            return
+        self.annotationsApplied.emit(int(applied), len(self._annotations))
+
+    def add_annotations_from_preview(self, payload):
+        """页面里新建划线：一个 id 可含多个锚点（选区跨块时每块一条记录）。"""
+        try:
+            data = json.loads(payload)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        ident = str(data.get("id") or "")
+        anchors = data.get("annotations")
+        if not ident or not isinstance(anchors, list):
+            return
+        color = data.get("color")
+        if color not in annotations.COLORS:
+            color = annotations.DEFAULT_COLOR
+        note = data.get("note") if isinstance(data.get("note"), str) else ""
+        created = time.time()
+        records = annotations.normalize([
+            dict(anchor, id=ident, color=color, note=note, created=created)
+            for anchor in anchors if isinstance(anchor, dict)
+        ])
+        if not records:
+            return
+        self._annotations.extend(records)
+        self.annotationsChanged.emit(self.annotations())
+
+    def update_annotation_note(self, annotation_id, note):
+        changed = False
+        for record in self._annotations:
+            if record.get("id") == annotation_id:
+                record["note"] = note
+                changed = True
+        if changed:
+            self.annotationsChanged.emit(self.annotations())
+
+    def set_annotation_color(self, annotation_id, color):
+        if color not in annotations.COLORS:
+            return
+        changed = False
+        for record in self._annotations:
+            if record.get("id") == annotation_id:
+                record["color"] = color
+                changed = True
+        if changed:
+            self.annotationsChanged.emit(self.annotations())
+
+    def delete_annotation(self, annotation_id):
+        kept = [r for r in self._annotations if r.get("id") != annotation_id]
+        if len(kept) == len(self._annotations):
+            return
+        self._annotations = kept
+        self.annotationsChanged.emit(self.annotations())
 
     def _update_content_with_js(self, html_content):
         """通过JavaScript更新内容，而不是重新加载整个页面"""
@@ -612,6 +1372,8 @@ class MarkdownPreview(QWebEngineView):
         js_code = f"""
         (function() {{
             try {{
+                // 内容整块换掉前先收起笔记框：它按旧 DOM 定位，已经没有意义
+                mdpadAnnotClosePopover();
                 var contentDiv = document.getElementById('content');
                 if (contentDiv) {{
                     // 先获取当前的滚动位置
@@ -645,6 +1407,8 @@ class MarkdownPreview(QWebEngineView):
         if self._highlight_state:
             # 内容整块重建后 <mark> 也没了，重包一遍（不抢滚动位置）
             self.page().runJavaScript("mdpadReapplyHighlight();")
+        # 划线同理：DOM 是新的一批，按锚点重新定位并包裹
+        self._apply_annotations()
 
     def highlight(self, term, index=0, case_sensitive=False, scroll=True):
         """在预览里高亮所有命中，当前命中（index，0 起）蓝底，可选滚到视野中间。
