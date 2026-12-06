@@ -3,6 +3,8 @@
 - 查找：下一个 / 上一个（循环）、大小写敏感单选框、匹配计数
 - 替换：替换当前、全部替换（反向位置替换，免疫替换文本自引用）
 - 直接操作 QTextEdit 文档（QTextDocument.find），不依赖正则
+- 勾「搜划线笔记」后改在预览的划线笔记里找（笔记内容 + 被划的原文），
+  命中只把划线区域滚进视野并高亮那一块（笔记正文不在页面里）
 - 视觉与帮助/保存确认对话框一致：复用 MessageBoxBase 的卡片样式
   （FluentStyleSheet.DIALOG + #centerWidget + 投影），仅去掉模态遮罩
 """
@@ -13,7 +15,7 @@ from PyQt5.QtWidgets import (
     QShortcut, QGraphicsDropShadowEffect,
 )
 from qfluentwidgets import (
-    LineEdit, PushButton, ToolButton, RadioButton, BodyLabel, SubtitleLabel,
+    LineEdit, PushButton, ToolButton, RadioButton, CheckBox, BodyLabel, SubtitleLabel,
     FluentStyleSheet,
 )
 
@@ -71,6 +73,8 @@ class FindReplaceDialog(QDialog):
         super().__init__(main_window)
         self._main = main_window
         self._editor = main_window.text_edit
+        # 划线笔记模式下当前定位到的那条（id）；结果集变化时清空重新开始
+        self._annot_cursor = ""
 
         self.setWindowTitle("查找与替换")
         self.setWindowFlag(Qt.Tool, True)
@@ -87,7 +91,11 @@ class FindReplaceDialog(QDialog):
         # 状态联动
         self.find_box.textChanged.connect(self._refresh_count)
         self.case_sensitive_radio.toggled.connect(self._refresh_count)
+        self.annot_check.toggled.connect(self._on_mode_changed)
         self._editor.document().contentsChanged.connect(self._refresh_count)
+        # 笔记增删改后结果集可能变化；定位结果用来提示失效划线
+        self._main.preview.annotationsChanged.connect(lambda _records: self._refresh_count())
+        self._main.preview.annotationFocused.connect(self._on_annotation_focused)
 
         # 快捷键：查找/替换四键由主窗口以 ApplicationShortcut 注册（查找窗有焦点时
         # 也生效）；这里再注册同名序列会与主窗口互判歧义，导致两边都不触发。
@@ -163,10 +171,17 @@ class FindReplaceDialog(QDialog):
         replace_row.addWidget(self.replace_all_btn)
         layout.addLayout(replace_row)
 
-        # 选项行：单个单选框，选中=区分大小写，默认不选中（不敏感）
+        # 选项行：区分大小写 + 搜划线笔记（在预览的划线笔记里找，命中高亮划线区域）
         option_row = QHBoxLayout()
         self.case_sensitive_radio = RadioButton("区分大小写", self.card)
+        self.annot_check = CheckBox("搜划线笔记", self.card)
+        self.annot_check.setToolTip(
+            "在预览的划线笔记里查找：匹配笔记内容与被划的原文，\n"
+            "命中后把划线区域滚进视野并高亮那一块"
+        )
         option_row.addWidget(self.case_sensitive_radio)
+        option_row.addSpacing(16)
+        option_row.addWidget(self.annot_check)
         option_row.addStretch(1)
         layout.addLayout(option_row)
 
@@ -256,7 +271,25 @@ class FindReplaceDialog(QDialog):
 
     # ---------- 计数 ----------
 
+    def _annotation_mode(self):
+        """是否在划线笔记里查找。"""
+        return self.annot_check.isChecked()
+
+    def _on_mode_changed(self, checked):
+        """切换查找范围：笔记模式清掉正文高亮、正文模式清掉笔记焦点。"""
+        self.replace_box.setEnabled(not checked)
+        preview = self._main.preview
+        if checked:
+            preview.highlight("")
+        else:
+            preview.clear_annotation_focus()
+        self._annot_cursor = ""
+        self._refresh_count()
+
     def _refresh_count(self):
+        if self._annotation_mode():
+            self._refresh_annotation_count()
+            return
         query = self._query()
         self.replace_btn.setEnabled(bool(query))
         self.replace_all_btn.setEnabled(bool(query))
@@ -267,6 +300,19 @@ class FindReplaceDialog(QDialog):
         self.count_label.setText(f"共 {count} 处" if count else "无匹配")
         # 查找词变化时同步预览高亮（不抢滚动；分屏/预览模式才可见）
         self._highlight_preview(scroll=False)
+
+    def _refresh_annotation_count(self):
+        """笔记模式的计数：按「一条笔记」（id）算，不按记录条数算。"""
+        self.replace_btn.setEnabled(False)
+        self.replace_all_btn.setEnabled(False)
+        self._annot_cursor = ""
+        groups = self._matched_annotations()
+        if not groups:
+            self.count_label.setText("无划线笔记" if not self._query() else "无匹配")
+        elif self._query():
+            self.count_label.setText(f"共 {len(groups)} 条")
+        else:
+            self.count_label.setText(f"共 {len(groups)} 条划线笔记")
 
     # ---------- 预览侧高亮（分屏/预览模式下，编辑区照旧正常选中） ----------
 
@@ -300,11 +346,130 @@ class FindReplaceDialog(QDialog):
         return index
 
     def hideEvent(self, event):
-        """关闭查找窗时把预览高亮清掉（免得留下一地黄底）。"""
+        """关闭查找窗时把预览高亮清掉（免得留下一地黄底 / 一个焦点框）。"""
         preview = self._preview()
         if preview is not None:
             preview.highlight("")
+        self._main.preview.clear_annotation_focus()
         super().hideEvent(event)
+
+    # ---------- 划线笔记检索 ----------
+
+    def _annotation_groups(self):
+        """按 id 归并标注记录（跨块的一条笔记有多条记录），按正文先后排序。"""
+        groups = {}
+        for record in self._main.preview.annotations():
+            ident = str(record.get("id") or "")
+            if not ident:
+                continue
+            groups.setdefault(ident, []).append(record)
+
+        def order_key(item):
+            records = item[1]
+            return (
+                min(int(r.get("block_line") or 0) for r in records),
+                min(int(r.get("offset") or 0) for r in records),
+            )
+
+        return [records for _ident, records in sorted(groups.items(), key=order_key)]
+
+    def _matched_annotations(self):
+        """命中写法：笔记内容或被划的原文包含查找词；空查找词 = 列出全部笔记。"""
+        needle = self._query()
+        if not self._case_sensitive():
+            needle = needle.lower()
+        matched = []
+        for group in self._annotation_groups():
+            note = " ".join(r.get("note") or "" for r in group)
+            quote = " ".join(r.get("quote") or "" for r in group)
+            haystack = note + "\n" + quote
+            if not self._case_sensitive():
+                haystack = haystack.lower()
+            if not needle or needle in haystack:
+                matched.append(group)
+        return matched
+
+    def _find_annotation(self, backward):
+        """在笔记之间前后跳：定位到划线区域（预览）+ 对应源码位置（编辑器）。"""
+        groups = self._matched_annotations()
+        if not groups:
+            self._main.notify("info", "查找", "没有匹配的划线笔记", duration=2000)
+            return False
+        ids = [str(group[0].get("id") or "") for group in groups]
+        wrapped = False
+        if self._annot_cursor in ids:
+            index = ids.index(self._annot_cursor) + (-1 if backward else 1)
+            if index < 0:
+                index, wrapped = len(groups) - 1, True
+            elif index >= len(groups):
+                index, wrapped = 0, True
+        else:
+            index = len(groups) - 1 if backward else 0
+        group = groups[index]
+        self._annot_cursor = ids[index]
+        self._jump_annotation(group)
+        self.count_label.setText(f"第 {index + 1}/{len(groups)} 条")
+        if wrapped:
+            self._main.notify(
+                "info", "查找",
+                "已到最后一条，循环到开头" if not backward else "已到第一条，循环到末尾",
+                duration=2000,
+            )
+        return True
+
+    def _jump_annotation(self, group):
+        """预览滚到划线并高亮那一块；编辑器选中对应的原文。"""
+        record = group[0]
+        self._main.preview.focus_annotation(str(record.get("id") or ""), scroll=True)
+        self._jump_editor(record)
+
+    def _jump_editor(self, record):
+        """在编辑区定位这条笔记：优先按原文（带上下文）找，找不到再按行号 + 偏移落点。
+
+        sidecar 的 block_line 是渲染块的起始行、offset 是从块文本算起的，正文里
+        夹着 Markdown 标记或换行时两者对不上，所以先按 prefix+quote / quote 搜。
+        """
+        document = self._editor.document()
+        line = max(1, int(record.get("block_line") or 1))
+        block = document.findBlockByNumber(line - 1)
+        start = block.position() if block.isValid() else 0
+        quote = record.get("quote") or ""
+        prefix = record.get("prefix") or ""
+        cursor = None
+        for needle in (prefix + quote if prefix and quote else "", quote):
+            if not needle:
+                continue
+            found = document.find(needle, start)
+            if found.isNull() and start:
+                found = document.find(needle, 0)
+            if not found.isNull():
+                cursor = found
+                if quote and needle != quote:
+                    # prefix+quote 命中：把选区收窄到原文本身
+                    end = found.selectionEnd()
+                    cursor.setPosition(end - len(quote))
+                    cursor.setPosition(end, QTextCursor.KeepAnchor)
+                break
+        if cursor is None:
+            cursor = QTextCursor(block)
+            room = max(0, block.length() - 1)
+            offset = min(max(0, int(record.get("offset") or 0)), room)
+            cursor.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, offset)
+            length = min(len(quote), room - offset)
+            if length > 0:
+                cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, length)
+        self._editor.setTextCursor(cursor)
+        self._editor.centerCursor()
+
+    def _on_annotation_focused(self, _annotation_id, applied):
+        """页面里没找到这条划线的 mark：原文多半已经改掉，给一次提示。"""
+        if applied:
+            return
+        self._main.notify(
+            "info", "划线笔记",
+            "这条笔划在当前正文里定位不到（被划的原文可能已修改），已在编辑区跳到对应位置。",
+            duration=3000,
+        )
 
     # ---------- 查找 ----------
 
@@ -317,6 +482,8 @@ class FindReplaceDialog(QDialog):
         return self._find(backward=True)
 
     def _find(self, backward):
+        if self._annotation_mode():
+            return self._find_annotation(backward)
         query = self._query()
         if not query:
             self.show_find()
@@ -370,6 +537,9 @@ class FindReplaceDialog(QDialog):
 
     def replace_current(self):
         """替换当前匹配并跳到下一个；还没定位到匹配时先自动找下一个再替换。"""
+        if self._annotation_mode():
+            self._main.notify("info", "替换", "「搜划线笔记」模式下不支持替换", duration=2500)
+            return
         query = self._query()
         if not query:
             self._main.notify("info", "替换", "请先用 Ctrl+F 输入查找内容", duration=2500)
@@ -385,6 +555,9 @@ class FindReplaceDialog(QDialog):
 
     def replace_all(self):
         """从文档开头替换全部匹配（反向位置替换，免疫自引用），报告数量。"""
+        if self._annotation_mode():
+            self._main.notify("info", "替换", "「搜划线笔记」模式下不支持替换", duration=2500)
+            return
         query = self._query()
         if not query:
             self._main.notify("info", "替换", "请先用 Ctrl+F 输入查找内容", duration=2500)

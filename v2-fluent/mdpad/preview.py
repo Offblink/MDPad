@@ -323,6 +323,13 @@ BASE_HTML = """
 
         mark.mdpad-annot:hover { filter: brightness(0.96); }
 
+        /* 查找定位到某条划线笔记：焦点只画在被划住的那一小块区域上（笔记正文不在页面里） */
+        mark.mdpad-annot.mdpad-annot-focus {
+            background: #9ecbff;
+            box-shadow: inset 0 -0.25em 0 rgba(0, 102, 214, 0.45),
+                        0 0 0 2px rgba(0, 102, 214, 0.55);
+        }
+
         #mdpad-annot-toolbar {
             position: fixed;
             display: none;
@@ -921,6 +928,32 @@ BASE_HTML = """
             return 'a' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
         }
 
+        // 查找定位到某条划线笔记：只给被划住的那一小块加焦点样式（笔记正文不在页面里），
+        // 可选把它滚进视野中间。同一 id 跨块的多段一起进焦点态。
+        function mdpadFocusAnnotation(id, scroll) {
+            mdpadClearAnnotationFocus();
+            var marks = document.querySelectorAll('mark.mdpad-annot');
+            var hit = [];
+            var i;
+            for (i = 0; i < marks.length; i++) {
+                if (marks[i].getAttribute('data-annot-id') === id) { hit.push(marks[i]); }
+            }
+            if (!hit.length) { return JSON.stringify({applied: 0}); }
+            for (i = 0; i < hit.length; i++) { hit[i].classList.add('mdpad-annot-focus'); }
+            if (scroll) {
+                var box = hit[0].getBoundingClientRect();
+                var target = window.scrollY + box.top - (window.innerHeight / 2) + (box.height / 2);
+                mdpadScrollTo(Math.max(0, target));
+            }
+            return JSON.stringify({applied: hit.length, text: hit[0].textContent});
+        }
+
+        function mdpadClearAnnotationFocus() {
+            var old = document.querySelectorAll('mark.mdpad-annot-focus');
+            for (var i = 0; i < old.length; i++) { old[i].classList.remove('mdpad-annot-focus'); }
+        }
+
+
         function mdpadEnsureToolbar() {
             if (mdpadAnnotationToolbar) { return mdpadAnnotationToolbar; }
             var bar = document.createElement('div');
@@ -1221,7 +1254,10 @@ BASE_HTML = """
             var marks = document.querySelectorAll('mark.mdpad-annot');
             for (var i = 0; i < marks.length; i++) {
                 if (marks[i].getAttribute('data-annot-id') === id) {
+                    // 改色时保留查找给的焦点态（className 整体赋值会把它抹掉）
+                    var focused = marks[i].classList.contains('mdpad-annot-focus');
                     marks[i].className = 'mdpad-annot mdpad-annot-' + color;
+                    if (focused) { marks[i].classList.add('mdpad-annot-focus'); }
                 }
             }
         }
@@ -1404,6 +1440,8 @@ class MarkdownPreview(QWebEngineView):
     noteEditingChanged = pyqtSignal(bool)
     # 内容重建后实际重放成功的条数（总数），用于提示失效标注。
     annotationsApplied = pyqtSignal(int, int)
+    # 查找定位某条划线笔记的结果（id, 页面里命中的 mark 段数）；0 = 原文已改、定位不到。
+    annotationFocused = pyqtSignal(str, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1429,6 +1467,8 @@ class MarkdownPreview(QWebEngineView):
         self._highlight_state = None
         # 划线笔记：锚点列表由主窗口从 sidecar 载入，之后每次内容重建都重放
         self._annotations = []
+        # 查找定位到的划线笔记 id：内容重建后要重新加回焦点样式（不抢滚动）
+        self._focus_annotation_id = ""
 
         # 连接加载完成信号
         self.loadFinished.connect(self._on_load_finished)
@@ -1482,6 +1522,42 @@ class MarkdownPreview(QWebEngineView):
         if applied is None:
             return
         self.annotationsApplied.emit(int(applied), len(self._annotations))
+        # 查找定位的那条要跟着重建后的 DOM 重新加焦点（不抢滚动）
+        if self._focus_annotation_id:
+            self._run_annotation_focus(False, False)
+
+    # ---------- 查找定位到划线笔记 ----------
+
+    def focus_annotation(self, annotation_id, scroll=True):
+        """把某条划线笔记的划线区域滚进视野并加焦点样式（笔记正文不在页面里）。
+
+        只记 id：内容重建后（_on_annotations_applied）会自动重新加回来。
+        """
+        self._focus_annotation_id = annotation_id or ""
+        self._run_annotation_focus(bool(scroll), True)
+
+    def clear_annotation_focus(self):
+        """去掉焦点样式（关闭查找窗、切换查找范围时调用）。"""
+        self._focus_annotation_id = ""
+        if self._is_initialized:
+            self.page().runJavaScript("mdpadClearAnnotationFocus();")
+
+    def _run_annotation_focus(self, scroll, report):
+        if not self._is_initialized or not self._focus_annotation_id:
+            return
+        payload = json.dumps([self._focus_annotation_id, bool(scroll)])
+        annotation_id = self._focus_annotation_id
+
+        def done(result):
+            applied = 0
+            try:
+                applied = int(json.loads(result or "{}").get("applied") or 0)
+            except (TypeError, ValueError, AttributeError):
+                applied = 0
+            if report:
+                self.annotationFocused.emit(annotation_id, applied)
+
+        self.page().runJavaScript(f"mdpadFocusAnnotation.apply(null, {payload});", done)
 
     def add_annotations_from_preview(self, payload):
         """页面里新建划线：一个 id 可含多个锚点（选区跨块时每块一条记录）。"""
