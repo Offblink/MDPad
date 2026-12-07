@@ -8,7 +8,7 @@
 - 视觉与帮助/保存确认对话框一致：复用 MessageBoxBase 的卡片样式
   （FluentStyleSheet.DIALOG + #centerWidget + 投影），仅去掉模态遮罩
 """
-from PyQt5.QtCore import Qt, QEvent, pyqtSignal
+from PyQt5.QtCore import Qt, QEvent, pyqtSignal, QPoint, QRect
 from PyQt5.QtGui import QColor, QFont, QKeySequence, QTextCursor
 from PyQt5.QtWidgets import (
     QDialog, QFrame, QWidget, QVBoxLayout, QHBoxLayout,
@@ -330,7 +330,8 @@ class FindReplaceDialog(QDialog):
         if not query:
             preview.highlight("")
             return
-        preview.highlight(query, self._preview_ordinal(query), self._case_sensitive(), scroll)
+        preview.highlight(query, self._preview_ordinal(query), self._case_sensitive(), scroll,
+                          avoid=self)
 
     def _preview_ordinal(self, query):
         """当前命中在全文命中里的序号（0 起），用来对齐预览里"当前"那一处。"""
@@ -420,7 +421,7 @@ class FindReplaceDialog(QDialog):
     def _jump_annotation(self, group):
         """预览滚到划线并高亮那一块；编辑器选中对应的原文。"""
         record = group[0]
-        self._main.preview.focus_annotation(str(record.get("id") or ""), scroll=True)
+        self._main.preview.focus_annotation(str(record.get("id") or ""), scroll=True, avoid=self)
         self._jump_editor(record)
 
     def _jump_editor(self, record):
@@ -459,7 +460,7 @@ class FindReplaceDialog(QDialog):
             if length > 0:
                 cursor.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, length)
         self._editor.setTextCursor(cursor)
-        self._editor.centerCursor()
+        self._scroll_editor_cursor(cursor)
 
     def _on_annotation_focused(self, _annotation_id, applied):
         """页面里没找到这条划线的 mark：原文多半已经改掉，给一次提示。"""
@@ -503,7 +504,7 @@ class FindReplaceDialog(QDialog):
         if found.isNull():
             return False
         self._editor.setTextCursor(found)
-        self._editor.ensureCursorVisible()
+        self._scroll_editor_cursor(found)
         self._highlight_preview(scroll=True)
         if wrapped:
             self._main.notify(
@@ -512,6 +513,100 @@ class FindReplaceDialog(QDialog):
                 duration=2000,
             )
         return True
+
+    # ---------- 编辑区滚动（与预览同一套：默认居中，避开浮动查找窗） ----------
+
+    def _editor_occlusion(self):
+        """查找窗在编辑区视口里的遮挡范围 (left, top, right, bottom)；不遮挡返回 None。"""
+        if not self.isVisible():
+            return None
+        viewport = self._editor.viewport()
+        view = QRect(viewport.mapToGlobal(QPoint(0, 0)), viewport.size())
+        rect = self.frameGeometry().intersected(view)
+        if rect.width() <= 0 or rect.height() <= 0:
+            return None
+        left = rect.x() - view.x()
+        top = rect.y() - view.y()
+        return (left, top, left + rect.width(), top + rect.height())
+
+    @staticmethod
+    def _cursor_span_rect(editor, cursor):
+        """选区在视口里占的矩形（起点与终点两个 caret 矩形的并集）。"""
+        first = QTextCursor(cursor)
+        first.setPosition(max(cursor.selectionStart(), 0))
+        last = QTextCursor(cursor)
+        last.setPosition(max(cursor.selectionEnd(), 0))
+        return editor.cursorRect(first).united(editor.cursorRect(last))
+
+    def _scroll_editor_cursor(self, cursor):
+        """把编辑区命中滚进视野：默认居中，被查找窗挡住时改落到它的上方/下方空档。"""
+        editor = self._editor
+        editor.setTextCursor(cursor)
+        editor.centerCursor()
+        band = self._editor_occlusion()
+        if band is None:
+            return
+        span = self._cursor_span_rect(editor, cursor)
+        if span.right() <= band[0] or span.left() >= band[2]:
+            return  # 横向不重叠，没被挡
+        height = editor.viewport().height()
+        band_top = max(0, min(height, band[1]))
+        band_bottom = max(0, min(height, band[3]))
+        if band_bottom <= band_top:
+            return
+        if span.bottom() <= band_top or span.top() >= band_bottom:
+            return  # 居中后没被挡住，保持居中
+        hit_y = (span.top() + span.bottom()) / 2
+        if hit_y <= band_top:
+            use_top = True
+        elif hit_y >= band_bottom:
+            use_top = False
+        else:
+            # 正被挡住：选中心离命中更近的那一半
+            use_top = abs(hit_y - band_top / 2) <= abs(hit_y - (band_bottom + height) / 2)
+        top_free = band_top
+        bottom_free = height - band_bottom
+        min_free = 72  # 空档至少约三行正文，太窄就当没有
+        if use_top and top_free < min_free and bottom_free > top_free:
+            use_top = False
+        elif not use_top and bottom_free < min_free and top_free > bottom_free:
+            use_top = True
+        free_top, free_bottom = (0, band_top) if use_top else (band_bottom, height)
+        if free_bottom - free_top < min_free:
+            return  # 两侧都太窄，退回居中
+        target_y = (free_top + free_bottom) / 2
+        self._shift_editor_view(cursor, target_y)
+
+    def _shift_editor_view(self, cursor, target_y):
+        """把命中中心移到视口 target_y：先滚一格量出像素步长，再补剩余行程。
+
+        QPlainTextEdit 的滚动条按块计，块高不等（长段落换行后跨多行），
+        所以最多重测两轮，逐步收敛。
+        """
+        editor = self._editor
+        bar = editor.verticalScrollBar()
+        for _ in range(3):
+            span = self._cursor_span_rect(editor, cursor)
+            center = (span.top() + span.bottom()) / 2
+            if abs(center - target_y) < 0.5:
+                return
+            direction = 1 if center > target_y else -1
+            before = bar.value()
+            bar.setValue(before + direction)
+            if bar.value() == before:
+                return  # 已到文档头/尾
+            moved_span = self._cursor_span_rect(editor, cursor)
+            moved = (moved_span.top() + moved_span.bottom()) / 2
+            step = abs(moved - center)
+            if step < 0.5:
+                return
+            units = int(round(abs(moved - target_y) / step))
+            if units:
+                bar.setValue(bar.value() + direction * units)
+            after = self._cursor_span_rect(editor, cursor)
+            after_center = (after.top() + after.bottom()) / 2
+            if abs(after_center - target_y) <= step / 2 + 0.5:
+                return
 
     def _search_start(self, backward):
         """搜索起点：当前选中即查找词时跳过它，避免原地打转。"""

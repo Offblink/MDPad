@@ -5,7 +5,7 @@ import time
 import webbrowser
 import html as html_module
 
-from PyQt5.QtCore import Qt, QUrl, QObject, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import Qt, QUrl, QObject, pyqtSignal, pyqtSlot, QPoint, QRect
 from PyQt5.QtWebEngineWidgets import (
     QWebEngineView, QWebEnginePage, QWebEngineSettings,
 )
@@ -496,10 +496,59 @@ BASE_HTML = """
         /*mdpad-render-mermaid*/
 
         // 查找命中高亮：把预览里所有命中包成 <mark>（当前命中蓝底），
-        // 可选把当前命中滚到视野中间。公式渲染结果（.katex）、流程图
+        // 可选把当前命中滚进视野（默认居中，避开 floating 查找窗占的区域）。
+        // 公式渲染结果（.katex）、流程图
         // （.mdpad-mermaid，源码即将被 SVG 换掉）与脚本/样式跳过，
         // 免得把 KaTeX/mermaid 的排版结构拆坏。
         var mdpadHighlightState = null;
+
+        // 把命中块滚进视野：默认居中；给了 avoid（视口内的遮挡矩形
+        // [left, top, width, height]，例如居中的查找窗）且命中与它水平重叠时，
+        // 改为落在遮挡上方或下方的空档里，优先贴近命中当前所在的半区。
+        function mdpadScrollBoxIntoView(box, avoid) {
+            var vh = window.innerHeight || 0;
+            var top = 0;
+            var bottom = vh;
+            var minFree = 72;  // 空档至少约三行正文，太窄就当没有
+            if (avoid && avoid[2] > 0 && avoid[3] > 0) {
+                var aTop = Math.max(0, Math.min(vh, avoid[1]));
+                var aBottom = Math.max(0, Math.min(vh, avoid[1] + avoid[3]));
+                var overlapsX = box.right > avoid[0] && box.left < avoid[0] + avoid[2];
+                if (overlapsX && aBottom > aTop) {
+                    var hitY = box.top + box.height / 2;
+                    var topFree = aTop;
+                    var bottomFree = vh - aBottom;
+                    var useTop;
+                    if (hitY <= aTop) {
+                        useTop = true;
+                    } else if (hitY >= aBottom) {
+                        useTop = false;
+                    } else {
+                        // 正被挡住：选中心离命中更近的那一半
+                        useTop = (hitY - aTop / 2) <= ((aBottom + vh) / 2 - hitY);
+                    }
+                    // 选中的空档太窄就换另一侧（两侧都窄则退回居中）
+                    if (useTop && topFree < minFree && bottomFree > topFree) {
+                        useTop = false;
+                    } else if (!useTop && bottomFree < minFree && topFree > bottomFree) {
+                        useTop = true;
+                    }
+                    top = useTop ? 0 : aBottom;
+                    bottom = useTop ? aTop : vh;
+                }
+            }
+            var target;
+            if (bottom - top >= minFree) {
+                target = window.scrollY + box.top + box.height / 2 - (top + bottom) / 2;
+                if (box.height > bottom - top) {
+                    // 命中块比空档还高：至少让它的上沿落在空档里
+                    target = window.scrollY + box.top - top;
+                }
+            } else {
+                target = window.scrollY + box.top - vh / 2 + box.height / 2;
+            }
+            mdpadScrollTo(Math.max(0, target));
+        }
 
         function mdpadClearHighlight(root) {
             var marks = (root || document).querySelectorAll('mark.mdpad-find');
@@ -512,7 +561,7 @@ BASE_HTML = """
             }
         }
 
-        function mdpadHighlight(term, index, caseSensitive, scroll) {
+        function mdpadHighlight(term, index, caseSensitive, scroll, avoid) {
             var root = document.getElementById('content');
             if (!root) { return; }
             mdpadClearHighlight(root);
@@ -566,9 +615,7 @@ BASE_HTML = """
             var active = marks[Math.min(Math.max(index, 0), marks.length - 1)];
             active.className = 'mdpad-find mdpad-find-active';
             if (scroll) {
-                var box = active.getBoundingClientRect();
-                var target = window.scrollY + box.top - (window.innerHeight / 2) + (box.height / 2);
-                mdpadScrollTo(Math.max(0, target));
+                mdpadScrollBoxIntoView(active.getBoundingClientRect(), avoid);
             }
         }
 
@@ -930,7 +977,7 @@ BASE_HTML = """
 
         // 查找定位到某条划线笔记：只给被划住的那一小块加焦点样式（笔记正文不在页面里），
         // 可选把它滚进视野中间。同一 id 跨块的多段一起进焦点态。
-        function mdpadFocusAnnotation(id, scroll) {
+        function mdpadFocusAnnotation(id, scroll, avoid) {
             mdpadClearAnnotationFocus();
             var marks = document.querySelectorAll('mark.mdpad-annot');
             var hit = [];
@@ -941,9 +988,7 @@ BASE_HTML = """
             if (!hit.length) { return JSON.stringify({applied: 0}); }
             for (i = 0; i < hit.length; i++) { hit[i].classList.add('mdpad-annot-focus'); }
             if (scroll) {
-                var box = hit[0].getBoundingClientRect();
-                var target = window.scrollY + box.top - (window.innerHeight / 2) + (box.height / 2);
-                mdpadScrollTo(Math.max(0, target));
+                mdpadScrollBoxIntoView(hit[0].getBoundingClientRect(), avoid);
             }
             return JSON.stringify({applied: hit.length, text: hit[0].textContent});
         }
@@ -1528,13 +1573,14 @@ class MarkdownPreview(QWebEngineView):
 
     # ---------- 查找定位到划线笔记 ----------
 
-    def focus_annotation(self, annotation_id, scroll=True):
+    def focus_annotation(self, annotation_id, scroll=True, avoid=None):
         """把某条划线笔记的划线区域滚进视野并加焦点样式（笔记正文不在页面里）。
 
         只记 id：内容重建后（_on_annotations_applied）会自动重新加回来。
+        avoid 传挡住预览的浮动窗口（如查找与替换窗）：滚动时避开它占的区域。
         """
         self._focus_annotation_id = annotation_id or ""
-        self._run_annotation_focus(bool(scroll), True)
+        self._run_annotation_focus(bool(scroll), True, avoid)
 
     def clear_annotation_focus(self):
         """去掉焦点样式（关闭查找窗、切换查找范围时调用）。"""
@@ -1542,10 +1588,11 @@ class MarkdownPreview(QWebEngineView):
         if self._is_initialized:
             self.page().runJavaScript("mdpadClearAnnotationFocus();")
 
-    def _run_annotation_focus(self, scroll, report):
+    def _run_annotation_focus(self, scroll, report, avoid=None):
         if not self._is_initialized or not self._focus_annotation_id:
             return
-        payload = json.dumps([self._focus_annotation_id, bool(scroll)])
+        avoid_rect = self._occlusion_rect(avoid) if scroll else None
+        payload = json.dumps([self._focus_annotation_id, bool(scroll), avoid_rect])
         annotation_id = self._focus_annotation_id
 
         def done(result):
@@ -1662,15 +1709,31 @@ class MarkdownPreview(QWebEngineView):
         # 划线同理：DOM 是新的一批，按锚点重新定位并包裹
         self._apply_annotations()
 
-    def highlight(self, term, index=0, case_sensitive=False, scroll=True):
-        """在预览里高亮所有命中，当前命中（index，0 起）蓝底，可选滚到视野中间。
+    def _occlusion_rect(self, widget):
+        """把挡住预览的浮动窗口换算成视口内的 CSS 像素矩形。
+
+        QtWebEngine 未设 zoomFactor，Qt 逻辑像素与页面 CSS 像素 1:1，直接相减即可。
+        返回 [left, top, width, height]；窗口不可见或与预览不重叠返回 None。
+        """
+        if widget is None or not widget.isVisible():
+            return None
+        view = QRect(self.mapToGlobal(QPoint(0, 0)), self.size())
+        rect = widget.frameGeometry().intersected(view)
+        if rect.width() <= 0 or rect.height() <= 0:
+            return None
+        return [rect.x() - view.x(), rect.y() - view.y(), rect.width(), rect.height()]
+
+    def highlight(self, term, index=0, case_sensitive=False, scroll=True, avoid=None):
+        """在预览里高亮所有命中，当前命中（index，0 起）蓝底，可选滚进视野。
 
         term 为空即清除高亮。高亮会在预览内容重建后自动重包（见 _update_content_with_js）。
+        avoid 传挡住预览的浮动窗口（如查找与替换窗）：滚动时避开它占的区域。
         """
         self._highlight_state = (term or "", int(index), bool(case_sensitive)) if term else None
         if not self._is_initialized:
             return
-        payload = json.dumps([term or "", int(index), bool(case_sensitive), bool(scroll)])
+        avoid_rect = self._occlusion_rect(avoid) if scroll else None
+        payload = json.dumps([term or "", int(index), bool(case_sensitive), bool(scroll), avoid_rect])
         self.page().runJavaScript(f"mdpadHighlight.apply(null, {payload});")
 
     def follow_cursor(self, source_line):
